@@ -1,9 +1,13 @@
-name: Build macOS App
+name: Build macOS Release
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
 
 jobs:
   build-macos:
@@ -11,35 +15,59 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Install pnpm v12
+        run: npm install -g pnpm@12
 
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Run Rust tests
         run: cargo test -p cmdcatch-core -p cmdcatch-hook
 
-      - name: Build cmdcatch-hook binary
-        run: cargo build --release -p cmdcatch-hook
+      - name: Build cmdcatch-hook sidecar binary
+        run: |
+          cargo build --release -p cmdcatch-hook
+          TRIPLE=$(rustc -vV | sed -n 's|host: ||p')
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp target/release/cmdcatch-hook "apps/desktop/src-tauri/binaries/cmdcatch-hook-${TRIPLE}"
+          chmod +x "apps/desktop/src-tauri/binaries/cmdcatch-hook-${TRIPLE}"
 
       - name: Install desktop dependencies
         run: pnpm --dir apps/desktop install
 
+      - name: Generate macOS app icons
+        run: pnpm --dir apps/desktop tauri icon src-tauri/icons/icon.png
+
       - name: Build Tauri macOS bundle
         run: pnpm --dir apps/desktop tauri build
 
-      - name: Upload macOS bundle artifacts
+      - name: Package release assets
+        run: |
+          mkdir -p release-assets
+          cp target/release/bundle/dmg/*.dmg release-assets/
+          tar -czf release-assets/CmdCatch-macos-app.tar.gz -C target/release/bundle/macos CmdCatch.app
+          cp target/release/cmdcatch-hook release-assets/cmdcatch-hook-macos
+          ls -la release-assets/
+
+      - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: cmdcatch-macos
-          path: |
-            target/release/bundle/dmg/*.dmg
-            target/release/bundle/macos/*.app
-            target/release/cmdcatch-hook
+          name: cmdcatch-macos-release
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "CmdCatch ${TAG}" \
+              --notes "CmdCatch ${TAG} (macOS + Antigravity 第一期发布版)\n\n包含：\n- \`.dmg\` 安装镜像（内置 \`cmdcatch-hook\`）\n- \`CmdCatch-macos-app.tar.gz\` 应用压缩包\n- 独立 \`cmdcatch-hook-macos\` 二进制"
+          fi
