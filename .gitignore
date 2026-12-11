@@ -1,0 +1,22 @@
+# Rust
+/target
+**/*.rs.bk
+Cargo.lock
+
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+
+# Tauri
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.log
+*.db
+*.db-wal
+*.db-shm

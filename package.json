@@ -1,0 +1,14 @@
+{
+  "name": "cmdcatch-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "pnpm --dir apps/desktop tauri dev",
+    "dev:web": "pnpm --dir apps/desktop dev",
+    "build:web": "pnpm --dir apps/desktop build",
+    "build:hook": "cargo build --release -p cmdcatch-hook",
+    "build:mac": "cargo build --release -p cmdcatch-hook && pnpm --dir apps/desktop tauri build",
+    "test:rust": "cargo test -p cmdcatch-core -p cmdcatch-hook",
+    "check:rust": "cargo check -p cmdcatch-core -p cmdcatch-hook"
+  }
+}
