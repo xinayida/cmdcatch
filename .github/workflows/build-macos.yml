@@ -1,0 +1,45 @@
+name: Build macOS App
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Rust tests
+        run: cargo test -p cmdcatch-core -p cmdcatch-hook
+
+      - name: Build cmdcatch-hook binary
+        run: cargo build --release -p cmdcatch-hook
+
+      - name: Install desktop dependencies
+        run: pnpm --dir apps/desktop install
+
+      - name: Build Tauri macOS bundle
+        run: pnpm --dir apps/desktop tauri build
+
+      - name: Upload macOS bundle artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmdcatch-macos
+          path: |
+            target/release/bundle/dmg/*.dmg
+            target/release/bundle/macos/*.app
+            target/release/cmdcatch-hook
