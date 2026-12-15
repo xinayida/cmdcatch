@@ -55,7 +55,8 @@ fn run_cli() -> Result<()> {
 }
 
 /// Processes a single hook stdin payload: reads incremental assistant replies from the
-/// transcript, extracts shell code blocks, and stores them under the resolved project.
+/// transcript, extracts shell code blocks, and queues them for user confirmation when
+/// auto-capture is enabled.
 pub fn process_hook_payload(store: &Store, agent: &str, stdin_json: &str) -> Result<usize> {
     let event = match agent {
         "antigravity" => AntigravityAdapter::new().parse_hook_stdin(stdin_json)?,
@@ -78,33 +79,35 @@ pub fn process_hook_payload(store: &Store, agent: &str, stdin_json: &str) -> Res
         event.conversation_id.as_str()
     };
 
+    let settings = store.get_settings()?;
     let prev_offset = store.get_cursor(cursor_key)?;
     let delta = read_transcript_delta(transcript_path, prev_offset)?;
 
+    if !settings.auto_capture_enabled {
+        if delta.new_offset != prev_offset {
+            store.set_cursor(cursor_key, transcript_path_str, delta.new_offset)?;
+        }
+        return Ok(0);
+    }
+
     let project = resolve_project(&event.workspace_paths, event.cwd.as_deref());
-    let fallback_summary = event
-        .last_user_input
-        .as_deref()
-        .map(|s| truncate_summary(s, 72))
-        .unwrap_or_default();
 
     let mut captured = 0usize;
     for reply_markdown in &delta.assistant_texts {
         let commands = extract_commands_from_markdown(reply_markdown);
         for item in commands {
-            let summary = if item.summary.is_empty() {
-                fallback_summary.as_str()
-            } else {
-                item.summary.as_str()
-            };
-            store.upsert_command(
-                &project,
-                &item.command,
-                summary,
-                &event.agent,
-                Some(cursor_key),
-            )?;
-            captured += 1;
+            if store
+                .enqueue_pending_capture(
+                    &project,
+                    &item.command,
+                    &item.summary,
+                    &event.agent,
+                    Some(cursor_key),
+                )?
+                .is_some()
+            {
+                captured += 1;
+            }
         }
     }
 
@@ -115,20 +118,10 @@ pub fn process_hook_payload(store: &Store, agent: &str, stdin_json: &str) -> Res
     Ok(captured)
 }
 
-fn truncate_summary(input: &str, max_chars: usize) -> String {
-    let single_line = input.lines().next().unwrap_or("").trim();
-    if single_line.chars().count() <= max_chars {
-        single_line.to_string()
-    } else {
-        let mut s: String = single_line.chars().take(max_chars).collect();
-        s.push('…');
-        s
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cmdcatch_core::models::{AppSettings, ConfirmPendingItem};
     use std::fs;
     use std::io::Write;
     use tempfile::tempdir;
@@ -149,7 +142,7 @@ mod tests {
         f.flush().unwrap();
 
         let db_path = dir.path().join("cmdcatch.db");
-        let store = Store::open(&db_path).unwrap();
+        let mut store = Store::open(&db_path).unwrap();
 
         let payload = serde_json::json!({
             "conversationId": "conv-123",
@@ -165,6 +158,32 @@ mod tests {
         let count1 = process_hook_payload(&store, "antigravity", &payload).unwrap();
         assert_eq!(count1, 2);
 
+        // Before user confirmation, commands are in pending_captures and NOT yet saved in commands.
+        assert!(store.list_commands(None, None, None).unwrap().is_empty());
+        let pending = store.list_pending_captures().unwrap();
+        assert_eq!(pending.len(), 2);
+        assert!(pending
+            .iter()
+            .any(|p| p.command == "pnpm dev" && p.summary == "启动开发服务"));
+        assert!(pending
+            .iter()
+            .any(|p| p.command == "pnpm test" && p.summary == "运行测试"));
+
+        // Confirm saving both pending captures.
+        let confirm_items: Vec<ConfirmPendingItem> = pending
+            .iter()
+            .map(|p| ConfirmPendingItem {
+                id: p.id.clone(),
+                project_id: p.project_id.clone(),
+                command: p.command.clone(),
+                summary: p.summary.clone(),
+            })
+            .collect();
+        let clear_ids: Vec<String> = pending.iter().map(|p| p.id.clone()).collect();
+        store
+            .confirm_pending_captures(&confirm_items, &clear_ids)
+            .unwrap();
+
         // Re-running Stop hook without new transcript lines captures 0 duplicates.
         let count2 = process_hook_payload(&store, "antigravity", &payload).unwrap();
         assert_eq!(count2, 0);
@@ -177,5 +196,88 @@ mod tests {
         assert_eq!(cmds.len(), 2);
         assert!(cmds.iter().any(|c| c.command == "pnpm dev" && c.summary == "启动开发服务"));
         assert!(cmds.iter().any(|c| c.command == "pnpm test" && c.summary == "运行测试"));
+    }
+
+    #[test]
+    fn uses_preceding_text_instead_of_last_user_input() {
+        let dir = tempdir().unwrap();
+        let project_dir = dir.path().join("demo-app");
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let transcript = dir.path().join("transcript.jsonl");
+        let mut f = fs::File::create(&transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"plannerResponse":{{"response":"1. **查看实时日志**\n```bash\ntail -f app.log\n```\n\n```bash\necho bare\n```"}}}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let db_path = dir.path().join("cmdcatch.db");
+        let store = Store::open(&db_path).unwrap();
+
+        let payload = serde_json::json!({
+            "conversationId": "conv-456",
+            "workspacePaths": [project_dir.to_string_lossy()],
+            "transcriptPath": transcript.to_string_lossy(),
+            "cwd": project_dir.to_string_lossy(),
+            "lastUserInput": "我已经手动执行了，要如何看执行结果？",
+            "hookEventName": "Stop"
+        })
+        .to_string();
+
+        let captured = process_hook_payload(&store, "antigravity", &payload).unwrap();
+        assert_eq!(captured, 2);
+
+        let pending = store.list_pending_captures().unwrap();
+        let tail_cmd = pending.iter().find(|c| c.command == "tail -f app.log").unwrap();
+        assert_eq!(tail_cmd.summary, "查看实时日志");
+
+        let bare_cmd = pending.iter().find(|c| c.command == "echo bare").unwrap();
+        assert_eq!(bare_cmd.summary, "");
+    }
+
+    #[test]
+    fn skips_capture_when_auto_capture_disabled() {
+        let dir = tempdir().unwrap();
+        let project_dir = dir.path().join("paused-app");
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let transcript = dir.path().join("transcript.jsonl");
+        let mut f = fs::File::create(&transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"plannerResponse":{{"response":"```bash\npnpm build\n```"}}}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let db_path = dir.path().join("cmdcatch.db");
+        let store = Store::open(&db_path).unwrap();
+        store
+            .save_settings(&AppSettings {
+                auto_capture_enabled: false,
+                ..AppSettings::default()
+            })
+            .unwrap();
+
+        let payload = serde_json::json!({
+            "conversationId": "conv-789",
+            "workspacePaths": [project_dir.to_string_lossy()],
+            "transcriptPath": transcript.to_string_lossy(),
+            "cwd": project_dir.to_string_lossy(),
+            "hookEventName": "Stop"
+        })
+        .to_string();
+
+        let captured = process_hook_payload(&store, "antigravity", &payload).unwrap();
+        assert_eq!(captured, 0);
+        assert!(store.list_pending_captures().unwrap().is_empty());
+        assert!(store.list_commands(None, None, None).unwrap().is_empty());
+
+        // Re-enabling does not retroactively capture old messages that arrived while disabled.
+        store.save_settings(&AppSettings::default()).unwrap();
+        let captured_after = process_hook_payload(&store, "antigravity", &payload).unwrap();
+        assert_eq!(captured_after, 0);
     }
 }

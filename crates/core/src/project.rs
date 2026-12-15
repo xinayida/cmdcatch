@@ -53,10 +53,20 @@ pub fn resolve_project(workspace_paths: &[String], cwd: Option<&str>) -> Resolve
     ResolvedProject::uncategorized()
 }
 
-fn from_project_path(path: &Path) -> ResolvedProject {
+pub fn normalize_project_path(path: &Path) -> String {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let path_str = canonical.to_string_lossy().trim_end_matches('/').to_string();
-    let name = canonical
+    let s = canonical.to_string_lossy();
+    if s == "/" {
+        "/".to_string()
+    } else {
+        s.trim_end_matches('/').to_string()
+    }
+}
+
+pub fn from_project_path(path: &Path) -> ResolvedProject {
+    let path_str = normalize_project_path(path);
+    let normalized_path = Path::new(&path_str);
+    let name = normalized_path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .filter(|n| !n.is_empty())

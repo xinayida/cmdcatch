@@ -1,13 +1,16 @@
 mod tray;
 
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use cmdcatch_core::adapter::{AgentAdapter, AntigravityAdapter};
 use cmdcatch_core::db::Store;
 use cmdcatch_core::models::{
-    AppSettings, CommandRecord, ExecutionMode, HookInstallStatus, LaunchOutcome, Project,
+    AppSettings, CommandRecord, ConfirmPendingItem, ExecutionMode, HookInstallStatus,
+    LaunchOutcome, PendingCapture, Project,
 };
 use cmdcatch_core::terminal::launch_in_terminal;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
@@ -20,12 +23,101 @@ const TRAY_ID: &str = "cmdcatch-tray";
 pub struct AppState {
     pub store: Mutex<Store>,
     pub current_hotkey: Mutex<String>,
+    pub suppress_blur_hide: AtomicBool,
 }
 
 #[tauri::command]
 fn list_projects(state: State<AppState>) -> Result<Vec<Project>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.list_projects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_project(
+    app: AppHandle,
+    state: State<AppState>,
+    name: String,
+    root_path: Option<String>,
+) -> Result<Project, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let project = store
+        .create_project(&name, root_path.as_deref())
+        .map_err(|e| e.to_string())?;
+    let _ = refresh_tray_menu(&app, &store);
+    Ok(project)
+}
+
+#[tauri::command]
+async fn pick_project_directory(app: AppHandle) -> Result<Option<String>, String> {
+    app.state::<AppState>()
+        .suppress_blur_hide
+        .store(true, Ordering::SeqCst);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(false);
+    }
+
+    let picked = tauri::async_runtime::spawn_blocking(|| -> Result<Option<String>, String> {
+        let output = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"选择项目目录\")",
+            ])
+            .output()
+            .map_err(|e| format!("无法打开目录选择器: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("-128") || stderr.to_lowercase().contains("cancel") {
+                return Ok(None);
+            }
+            return Err(format!("选择目录失败: {}", stderr.trim()));
+        }
+
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let clean = if raw == "/" {
+            raw
+        } else {
+            raw.trim_end_matches('/').to_string()
+        };
+        Ok(Some(clean))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(true);
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+
+    let app_for_reset = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        app_for_reset
+            .state::<AppState>()
+            .suppress_blur_hide
+            .store(false, Ordering::SeqCst);
+    });
+
+    picked
+}
+
+#[tauri::command]
+fn move_commands(
+    app: AppHandle,
+    state: State<AppState>,
+    command_ids: Vec<String>,
+    target_project_id: String,
+) -> Result<usize, String> {
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    let moved = store
+        .move_commands(&command_ids, &target_project_id)
+        .map_err(|e| e.to_string())?;
+    let _ = refresh_tray_menu(&app, &store);
+    Ok(moved)
 }
 
 #[tauri::command]
@@ -118,6 +210,66 @@ fn delete_command(
 }
 
 #[tauri::command]
+fn add_manual_command(
+    app: AppHandle,
+    state: State<AppState>,
+    project_id: String,
+    command: String,
+    summary: String,
+    pinned: bool,
+) -> Result<CommandRecord, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let record = store
+        .add_manual_command(&project_id, &command, &summary, pinned)
+        .map_err(|e| e.to_string())?;
+    let _ = refresh_tray_menu(&app, &store);
+    Ok(record)
+}
+
+#[tauri::command]
+fn list_pending_captures(state: State<AppState>) -> Result<Vec<PendingCapture>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.list_pending_captures().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn mark_pending_captures_prompted(state: State<AppState>) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .mark_pending_captures_prompted()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn confirm_pending_captures(
+    app: AppHandle,
+    state: State<AppState>,
+    items: Vec<ConfirmPendingItem>,
+    clear_ids: Vec<String>,
+) -> Result<Vec<CommandRecord>, String> {
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    let saved = store
+        .confirm_pending_captures(&items, &clear_ids)
+        .map_err(|e| e.to_string())?;
+    let _ = refresh_tray_menu(&app, &store);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn discard_pending_captures(
+    app: AppHandle,
+    state: State<AppState>,
+    ids: Vec<String>,
+) -> Result<usize, String> {
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    let deleted = store
+        .discard_pending_captures(&ids)
+        .map_err(|e| e.to_string())?;
+    let _ = refresh_tray_menu(&app, &store);
+    Ok(deleted)
+}
+
+#[tauri::command]
 fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.get_settings().map_err(|e| e.to_string())
@@ -206,6 +358,21 @@ fn show_main_window(app: &AppHandle, open_settings: bool) {
     }
 }
 
+fn show_pending_capture_window(app: &AppHandle) {
+    if !app
+        .state::<AppState>()
+        .suppress_blur_hide
+        .load(Ordering::SeqCst)
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.center();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+    let _ = app.emit("cmdcatch://pending-captures", ());
+}
+
 fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
@@ -262,11 +429,19 @@ fn start_db_watcher(app: AppHandle, db_dir: PathBuf) {
             std::thread::sleep(Duration::from_millis(180));
             while rx.try_recv().is_ok() {}
 
+            let mut should_prompt = false;
             let state = app.state::<AppState>();
             if let Ok(store) = state.store.lock() {
+                if store.has_unprompted_pending_captures().unwrap_or(false) {
+                    let _ = store.mark_pending_captures_prompted();
+                    should_prompt = true;
+                }
                 let _ = refresh_tray_menu(&app, &store);
             }
             let _ = app.emit("cmdcatch://data-changed", ());
+            if should_prompt {
+                show_pending_capture_window(&app);
+            }
         }
     });
 }
@@ -287,6 +462,7 @@ pub fn run() {
         .manage(AppState {
             store: Mutex::new(store),
             current_hotkey: Mutex::new(initial_hotkey.clone()),
+            suppress_blur_hide: AtomicBool::new(false),
         })
         .setup(move |app| {
             // Hide Dock icon on macOS so CmdCatch runs cleanly as a menu bar utility.
@@ -308,6 +484,24 @@ pub fn run() {
                     let id = event.id().as_ref();
                     if id == tray::MENU_OPEN_PANEL {
                         show_main_window(app_handle, false);
+                    } else if id == tray::MENU_OPEN_PENDING {
+                        show_main_window(app_handle, false);
+                        let _ = app_handle.emit("cmdcatch://pending-captures", ());
+                    } else if id == tray::MENU_ADD_MANUAL_COMMAND {
+                        show_main_window(app_handle, false);
+                        let _ = app_handle.emit("cmdcatch://open-manual-add", ());
+                    } else if id == tray::MENU_TOGGLE_AUTO_CAPTURE {
+                        let state = app_handle.state::<AppState>();
+                        let updated = state.store.lock().ok().and_then(|store| {
+                            let mut next = store.get_settings().unwrap_or_default();
+                            next.auto_capture_enabled = !next.auto_capture_enabled;
+                            store.save_settings(&next).ok()?;
+                            let _ = refresh_tray_menu(app_handle, &store);
+                            Some(next)
+                        });
+                        if let Some(next) = updated {
+                            let _ = app_handle.emit("cmdcatch://settings-changed", next);
+                        }
                     } else if id == tray::MENU_OPEN_SETTINGS {
                         show_main_window(app_handle, true);
                     } else if id == tray::MENU_QUIT {
@@ -343,11 +537,35 @@ pub fn run() {
             let _ = register_app_hotkey(&handle, None, &initial_hotkey);
             start_db_watcher(handle.clone(), db_dir);
 
+            let has_unprompted_on_boot = {
+                let state = app.state::<AppState>();
+                state
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.has_unprompted_pending_captures().ok())
+                    .unwrap_or(false)
+            };
+            if has_unprompted_on_boot {
+                let handle_for_boot = handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(350));
+                    show_pending_capture_window(&handle_for_boot);
+                });
+            }
+
             if let Some(win) = app.get_webview_window("main") {
                 let win_clone = win.clone();
+                let handle_for_blur = handle.clone();
                 win.on_window_event(move |event| {
                     if let WindowEvent::Focused(false) = event {
-                        let _ = win_clone.hide();
+                        if !handle_for_blur
+                            .state::<AppState>()
+                            .suppress_blur_hide
+                            .load(Ordering::SeqCst)
+                        {
+                            let _ = win_clone.hide();
+                        }
                     }
                 });
             }
@@ -356,11 +574,19 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_projects,
+            create_project,
+            pick_project_directory,
             list_commands,
             launch_command,
             toggle_pin,
             update_command,
             delete_command,
+            add_manual_command,
+            list_pending_captures,
+            mark_pending_captures_prompted,
+            confirm_pending_captures,
+            discard_pending_captures,
+            move_commands,
             get_settings,
             save_settings,
             get_hook_status,

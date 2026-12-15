@@ -3,9 +3,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppSettings,
   CommandRecord,
+  ConfirmPendingItem,
   ExecutionMode,
   HookInstallStatus,
   LaunchOutcome,
+  PendingCapture,
   Project,
 } from "./types";
 
@@ -14,15 +16,35 @@ const isTauriEnv = () =>
 
 // Browser preview fallback data so `pnpm dev:web` works outside Tauri.
 let mockSettings: AppSettings = {
-  hotkey: "CommandOrControl+Shift+K",
+  hotkey: "Control+Command+K",
   terminalKind: "auto",
   customTerminalTemplate: "",
   openInNewTab: false,
   maxTrayProjects: 6,
   maxTrayCommandsPerProject: 5,
+  autoCaptureEnabled: true,
 };
 
+let mockPendingCaptures: PendingCapture[] = [];
+
 let mockHookInstalled = false;
+
+let mockProjects: Project[] = [
+  {
+    id: "proj_cmdcatch",
+    name: "cmdcatch",
+    rootPath: "/Users/wangwei/workspace/project/cmdcatch",
+    commandCount: 2,
+    lastActivityAt: new Date().toISOString(),
+  },
+  {
+    id: "uncategorized",
+    name: "未归类",
+    rootPath: null,
+    commandCount: 1,
+    lastActivityAt: new Date().toISOString(),
+  },
+];
 
 let mockCommands: CommandRecord[] = [
   {
@@ -84,24 +106,75 @@ let mockCommands: CommandRecord[] = [
 
 export async function listProjects(): Promise<Project[]> {
   if (!isTauriEnv()) {
-    const map = new Map<string, Project>();
+    const counts = new Map<string, number>();
     for (const cmd of mockCommands) {
-      const existing = map.get(cmd.projectId);
-      if (existing) {
-        existing.commandCount += 1;
-      } else {
-        map.set(cmd.projectId, {
-          id: cmd.projectId,
-          name: cmd.projectName,
-          rootPath: cmd.projectPath,
-          commandCount: 1,
-          lastActivityAt: cmd.lastSeenAt,
-        });
-      }
+      counts.set(cmd.projectId, (counts.get(cmd.projectId) ?? 0) + 1);
     }
-    return Array.from(map.values());
+    return mockProjects
+      .map((p) => ({
+        ...p,
+        commandCount: counts.get(p.id) ?? 0,
+      }))
+      .sort((a, b) => {
+        if (a.id === "uncategorized") return 1;
+        if (b.id === "uncategorized") return -1;
+        return b.lastActivityAt.localeCompare(a.lastActivityAt);
+      });
   }
   return invoke<Project[]>("list_projects");
+}
+
+export async function createProject(
+  name: string,
+  rootPath: string | null
+): Promise<Project> {
+  if (!isTauriEnv()) {
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error("项目名称不能为空");
+    const cleanPath = rootPath?.trim() || null;
+    if (cleanPath && mockProjects.some((p) => p.rootPath === cleanPath)) {
+      throw new Error("该路径已存在对应项目");
+    }
+    const created: Project = {
+      id: `proj_${Date.now()}`,
+      name: cleanName,
+      rootPath: cleanPath,
+      commandCount: 0,
+      lastActivityAt: new Date().toISOString(),
+    };
+    mockProjects = [created, ...mockProjects];
+    return created;
+  }
+  return invoke<Project>("create_project", { name, rootPath });
+}
+
+export async function pickProjectDirectory(): Promise<string | null> {
+  if (!isTauriEnv()) {
+    return "/Users/dev/new-project";
+  }
+  return invoke<string | null>("pick_project_directory");
+}
+
+export async function moveCommands(
+  commandIds: string[],
+  targetProjectId: string
+): Promise<number> {
+  if (!isTauriEnv()) {
+    const target = mockProjects.find((p) => p.id === targetProjectId);
+    if (!target) throw new Error("目标项目不存在");
+    const idSet = new Set(commandIds);
+    let moved = 0;
+    for (const cmd of mockCommands) {
+      if (idSet.has(cmd.id) && cmd.projectId !== targetProjectId) {
+        cmd.projectId = target.id;
+        cmd.projectName = target.name;
+        cmd.projectPath = target.rootPath;
+        moved += 1;
+      }
+    }
+    return moved;
+  }
+  return invoke<number>("move_commands", { commandIds, targetProjectId });
 }
 
 export async function listCommands(
@@ -178,6 +251,128 @@ export async function deleteCommand(commandId: string): Promise<void> {
   return invoke("delete_command", { commandId });
 }
 
+export async function addManualCommand(
+  projectId: string,
+  command: string,
+  summary: string,
+  pinned: boolean
+): Promise<CommandRecord> {
+  if (!isTauriEnv()) {
+    const cleanCmd = command.trim();
+    if (!cleanCmd) throw new Error("命令行内容不能为空");
+    const target = mockProjects.find((p) => p.id === projectId);
+    if (!target) throw new Error("目标项目不存在");
+    const now = new Date().toISOString();
+    const existing = mockCommands.find(
+      (c) => c.projectId === target.id && c.command.trim() === cleanCmd
+    );
+    if (existing) {
+      existing.seenCount += 1;
+      existing.lastSeenAt = now;
+      if (summary.trim()) existing.summary = summary.trim();
+      if (pinned) existing.pinned = true;
+      return existing;
+    }
+    const created: CommandRecord = {
+      id: `manual_${Date.now()}`,
+      projectId: target.id,
+      projectName: target.name,
+      projectPath: target.rootPath,
+      command: cleanCmd,
+      summary: summary.trim(),
+      sourceAgent: "manual",
+      conversationId: null,
+      pinned,
+      seenCount: 1,
+      runCount: 0,
+      createdAt: now,
+      lastSeenAt: now,
+      lastRunAt: null,
+      safetyWarning: null,
+    };
+    mockCommands = [created, ...mockCommands];
+    return created;
+  }
+  return invoke<CommandRecord>("add_manual_command", {
+    projectId,
+    command,
+    summary,
+    pinned,
+  });
+}
+
+export async function listPendingCaptures(): Promise<PendingCapture[]> {
+  if (!isTauriEnv()) return [...mockPendingCaptures];
+  return invoke<PendingCapture[]>("list_pending_captures");
+}
+
+export async function markPendingCapturesPrompted(): Promise<void> {
+  if (!isTauriEnv()) {
+    mockPendingCaptures = mockPendingCaptures.map((p) => ({ ...p, prompted: true }));
+    return;
+  }
+  return invoke("mark_pending_captures_prompted");
+}
+
+export async function confirmPendingCaptures(
+  items: ConfirmPendingItem[],
+  clearIds: string[]
+): Promise<CommandRecord[]> {
+  if (!isTauriEnv()) {
+    const clearSet = new Set(clearIds);
+    const saved: CommandRecord[] = [];
+    const now = new Date().toISOString();
+    for (const item of items) {
+      clearSet.add(item.id);
+      const pendingMeta = mockPendingCaptures.find((p) => p.id === item.id);
+      let proj = mockProjects.find((p) => p.id === item.projectId);
+      if (!proj && pendingMeta && pendingMeta.projectId === item.projectId) {
+        proj = {
+          id: pendingMeta.projectId,
+          name: pendingMeta.projectName,
+          rootPath: pendingMeta.projectPath,
+          commandCount: 0,
+          lastActivityAt: now,
+        };
+        mockProjects = [proj, ...mockProjects];
+      }
+      if (!proj) throw new Error("目标项目不存在");
+      const rec: CommandRecord = {
+        id: `cmd_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+        projectId: proj.id,
+        projectName: proj.name,
+        projectPath: proj.rootPath,
+        command: item.command.trim(),
+        summary: item.summary.trim(),
+        sourceAgent: pendingMeta?.sourceAgent ?? "antigravity",
+        conversationId: pendingMeta?.conversationId ?? null,
+        pinned: false,
+        seenCount: 1,
+        runCount: 0,
+        createdAt: now,
+        lastSeenAt: now,
+        lastRunAt: null,
+        safetyWarning: pendingMeta?.safetyWarning ?? null,
+      };
+      mockCommands = [rec, ...mockCommands];
+      saved.push(rec);
+    }
+    mockPendingCaptures = mockPendingCaptures.filter((p) => !clearSet.has(p.id));
+    return saved;
+  }
+  return invoke<CommandRecord[]>("confirm_pending_captures", { items, clearIds });
+}
+
+export async function discardPendingCaptures(ids: string[]): Promise<number> {
+  if (!isTauriEnv()) {
+    const idSet = new Set(ids);
+    const before = mockPendingCaptures.length;
+    mockPendingCaptures = mockPendingCaptures.filter((p) => !idSet.has(p.id));
+    return before - mockPendingCaptures.length;
+  }
+  return invoke<number>("discard_pending_captures", { ids });
+}
+
 export async function getSettings(): Promise<AppSettings> {
   if (!isTauriEnv()) return { ...mockSettings };
   return invoke<AppSettings>("get_settings");
@@ -239,4 +434,21 @@ export async function onWindowOpened(
 ): Promise<UnlistenFn> {
   if (!isTauriEnv()) return () => {};
   return listen<boolean>("cmdcatch://window-opened", (e) => cb(Boolean(e.payload)));
+}
+
+export async function onPendingCaptures(cb: () => void): Promise<UnlistenFn> {
+  if (!isTauriEnv()) return () => {};
+  return listen("cmdcatch://pending-captures", () => cb());
+}
+
+export async function onSettingsChanged(
+  cb: (settings: AppSettings) => void
+): Promise<UnlistenFn> {
+  if (!isTauriEnv()) return () => {};
+  return listen<AppSettings>("cmdcatch://settings-changed", (e) => cb(e.payload));
+}
+
+export async function onOpenManualAdd(cb: () => void): Promise<UnlistenFn> {
+  if (!isTauriEnv()) return () => {};
+  return listen("cmdcatch://open-manual-add", () => cb());
 }

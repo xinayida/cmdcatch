@@ -19,7 +19,8 @@ export function CommandPreview({ command }: CommandPreviewProps) {
           </span>
         </span>
         <span>
-          出现 {command.seenCount} 次 · 执行 {command.runCount} 次
+          {command.sourceAgent === "manual" ? "手动录入" : `来源: ${command.sourceAgent}`} · 出现{" "}
+          {command.seenCount} 次 · 执行 {command.runCount} 次
         </span>
       </div>
 

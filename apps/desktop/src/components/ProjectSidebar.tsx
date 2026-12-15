@@ -1,22 +1,34 @@
-import { Folder, Inbox, Layers } from "lucide-react";
+import { Folder, Inbox, Layers, Plus } from "lucide-react";
 import type { Project } from "../types";
 
 interface ProjectSidebarProps {
   projects: Project[];
   selectedProjectId: string;
   onSelect: (projectId: string) => void;
+  onCreateProject: () => void;
 }
 
 export function ProjectSidebar({
   projects,
   selectedProjectId,
   onSelect,
+  onCreateProject,
 }: ProjectSidebarProps) {
   const totalCount = projects.reduce((sum, p) => sum + p.commandCount, 0);
 
   return (
     <aside className="project-sidebar">
-      <div className="sidebar-label">项目分组</div>
+      <div className="sidebar-header">
+        <span className="sidebar-label">项目分组</span>
+        <button
+          type="button"
+          className="icon-btn sidebar-add-btn"
+          title="手动新建项目"
+          onClick={onCreateProject}
+        >
+          <Plus size={13} />
+        </button>
+      </div>
 
       <button
         type="button"

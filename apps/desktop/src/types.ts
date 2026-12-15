@@ -48,6 +48,7 @@ export interface AppSettings {
   openInNewTab: boolean;
   maxTrayProjects: number;
   maxTrayCommandsPerProject: number;
+  autoCaptureEnabled: boolean;
 }
 
 export interface HookInstallStatus {
@@ -56,4 +57,25 @@ export interface HookInstallStatus {
   pluginDir: string;
   hookBinaryPath: string | null;
   message: string;
+}
+
+export interface PendingCapture {
+  id: string;
+  projectId: string;
+  projectName: string;
+  projectPath: string | null;
+  command: string;
+  summary: string;
+  sourceAgent: string;
+  conversationId: string | null;
+  prompted: boolean;
+  createdAt: string;
+  safetyWarning: SafetyWarning | null;
+}
+
+export interface ConfirmPendingItem {
+  id: string;
+  projectId: string;
+  command: string;
+  summary: string;
 }

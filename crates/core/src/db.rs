@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,10 +9,11 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::models::{
-    AppSettings, CommandRecord, Project, UNCATEGORIZED_PROJECT_ID, UNCATEGORIZED_PROJECT_NAME,
+    AppSettings, CommandRecord, ConfirmPendingItem, PendingCapture, Project,
+    UNCATEGORIZED_PROJECT_ID, UNCATEGORIZED_PROJECT_NAME,
 };
 use crate::parser::normalize_command;
-use crate::project::ResolvedProject;
+use crate::project::{from_project_path, normalize_project_path, ResolvedProject};
 use crate::safety::inspect_command;
 
 pub struct Store {
@@ -107,6 +109,21 @@ impl Store {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS pending_captures (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                project_name TEXT NOT NULL,
+                project_path TEXT,
+                command TEXT NOT NULL,
+                normalized_hash TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                source_agent TEXT NOT NULL DEFAULT 'antigravity',
+                conversation_id TEXT,
+                prompted INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(project_id, normalized_hash)
+            );
             ",
         )?;
 
@@ -130,13 +147,60 @@ impl Store {
             INSERT INTO projects (id, name, root_path, created_at, updated_at)
             VALUES (?1, ?2, ?3, ?4, ?4)
             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                root_path = COALESCE(excluded.root_path, projects.root_path),
+                root_path = COALESCE(projects.root_path, excluded.root_path),
                 updated_at = excluded.updated_at
             ",
             params![proj.id, proj.name, proj.root_path, now],
         )?;
         Ok(())
+    }
+
+    pub fn create_project(&self, name: &str, root_path: Option<&str>) -> Result<Project> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            anyhow::bail!("项目名称不能为空");
+        }
+
+        let clean_path = root_path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| normalize_project_path(Path::new(s)));
+
+        let id = match &clean_path {
+            Some(p) => from_project_path(Path::new(p)).id,
+            None => format!("proj_{}", &Uuid::new_v4().simple().to_string()[..16]),
+        };
+
+        if let Some(ref p) = clean_path {
+            let existing: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT id, name FROM projects WHERE id = ?1 OR root_path = ?2",
+                    params![id, p],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((_, existing_name)) = existing {
+                anyhow::bail!("该路径已存在对应项目：{}", existing_name);
+            }
+        }
+
+        let now = now_rfc3339();
+        self.conn.execute(
+            "
+            INSERT INTO projects (id, name, root_path, created_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?4)
+            ",
+            params![id, clean_name, clean_path, now],
+        )?;
+
+        Ok(Project {
+            id,
+            name: clean_name.to_string(),
+            root_path: clean_path,
+            command_count: 0,
+            last_activity_at: now,
+        })
     }
 
     /// Upserts a command under the resolved project, deduplicating by normalized command hash.
@@ -228,7 +292,6 @@ impl Store {
             FROM projects p
             LEFT JOIN commands c ON c.project_id = p.id
             GROUP BY p.id
-            HAVING command_count > 0 OR p.id = ?1
             ORDER BY
                 CASE WHEN p.id = ?1 THEN 1 ELSE 0 END ASC,
                 last_activity_at DESC
@@ -424,6 +487,186 @@ impl Store {
         Ok(())
     }
 
+    pub fn move_commands(
+        &mut self,
+        command_ids: &[String],
+        target_project_id: &str,
+    ) -> Result<usize> {
+        let target_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            params![target_project_id],
+            |row| row.get(0),
+        )?;
+        if !target_exists {
+            anyhow::bail!("目标项目不存在: {}", target_project_id);
+        }
+
+        let mut unique_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for id in command_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_ids.push(trimmed.to_string());
+            }
+        }
+        if unique_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let now = now_rfc3339();
+        let tx = self.conn.transaction()?;
+        let mut moved = 0usize;
+
+        for cmd_id in &unique_ids {
+            let src: Option<(
+                String,
+                String,
+                String,
+                i64,
+                i64,
+                i64,
+                String,
+                Option<String>,
+            )> = tx
+                .query_row(
+                    "
+                    SELECT project_id, normalized_hash, summary, pinned, seen_count, run_count, last_seen_at, last_run_at
+                    FROM commands
+                    WHERE id = ?1
+                    ",
+                    params![cmd_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                            row.get(7)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            let Some((
+                src_project_id,
+                normalized_hash,
+                src_summary,
+                src_pinned,
+                src_seen,
+                src_run,
+                src_last_seen,
+                src_last_run,
+            )) = src
+            else {
+                continue;
+            };
+
+            if src_project_id == target_project_id {
+                continue;
+            }
+
+            let existing: Option<(String, String, i64, i64, i64, String, Option<String>)> = tx
+                .query_row(
+                    "
+                    SELECT id, summary, pinned, seen_count, run_count, last_seen_at, last_run_at
+                    FROM commands
+                    WHERE project_id = ?1 AND normalized_hash = ?2
+                    ",
+                    params![target_project_id, normalized_hash],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+
+            if let Some((
+                existing_id,
+                existing_summary,
+                existing_pinned,
+                existing_seen,
+                existing_run,
+                existing_last_seen,
+                existing_last_run,
+            )) = existing
+            {
+                let merged_summary = if existing_summary.trim().is_empty() {
+                    src_summary
+                } else {
+                    existing_summary
+                };
+                let merged_pinned = if existing_pinned != 0 || src_pinned != 0 {
+                    1
+                } else {
+                    0
+                };
+                let merged_seen = existing_seen + src_seen;
+                let merged_run = existing_run + src_run;
+                let merged_last_seen = if src_last_seen > existing_last_seen {
+                    src_last_seen
+                } else {
+                    existing_last_seen
+                };
+                let merged_last_run = match (existing_last_run, src_last_run) {
+                    (Some(a), Some(b)) => Some(if b > a { b } else { a }),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+
+                tx.execute(
+                    "
+                    UPDATE commands
+                    SET summary = ?1,
+                        pinned = ?2,
+                        seen_count = ?3,
+                        run_count = ?4,
+                        last_seen_at = ?5,
+                        last_run_at = ?6
+                    WHERE id = ?7
+                    ",
+                    params![
+                        merged_summary,
+                        merged_pinned,
+                        merged_seen,
+                        merged_run,
+                        merged_last_seen,
+                        merged_last_run,
+                        existing_id
+                    ],
+                )?;
+                tx.execute("DELETE FROM commands WHERE id = ?1", params![cmd_id])?;
+            } else {
+                tx.execute(
+                    "UPDATE commands SET project_id = ?1 WHERE id = ?2",
+                    params![target_project_id, cmd_id],
+                )?;
+            }
+
+            moved += 1;
+        }
+
+        if moved > 0 {
+            tx.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+                params![now, target_project_id],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(moved)
+    }
+
     pub fn record_run(&self, id: &str) -> Result<()> {
         let now = now_rfc3339();
         self.conn.execute(
@@ -493,6 +736,460 @@ impl Store {
         )?;
         Ok(())
     }
+
+    /// Manually adds a command into an existing project (deduplicated by normalized hash).
+    pub fn add_manual_command(
+        &self,
+        project_id: &str,
+        raw_command: &str,
+        summary: &str,
+        pinned: bool,
+    ) -> Result<CommandRecord> {
+        let normalized = normalize_command(raw_command);
+        if normalized.is_empty() {
+            anyhow::bail!("命令行内容不能为空");
+        }
+
+        let target_id = if project_id.trim().is_empty() {
+            UNCATEGORIZED_PROJECT_ID
+        } else {
+            project_id.trim()
+        };
+
+        let project_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+            params![target_id],
+            |row| row.get(0),
+        )?;
+        if !project_exists {
+            anyhow::bail!("目标项目不存在: {}", target_id);
+        }
+
+        let hash = hash_command(&normalized);
+        let now = now_rfc3339();
+        let clean_summary = summary.trim();
+
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM commands WHERE project_id = ?1 AND normalized_hash = ?2",
+                params![target_id, hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let saved_id = if let Some(id) = existing_id {
+            self.conn.execute(
+                "
+                UPDATE commands
+                SET seen_count = seen_count + 1,
+                    last_seen_at = ?1,
+                    summary = CASE
+                        WHEN ?2 != '' THEN ?2
+                        ELSE summary
+                    END,
+                    pinned = CASE
+                        WHEN ?3 != 0 THEN 1
+                        ELSE pinned
+                    END
+                WHERE id = ?4
+                ",
+                params![now, clean_summary, if pinned { 1 } else { 0 }, id],
+            )?;
+            id
+        } else {
+            let id = Uuid::new_v4().to_string();
+            self.conn.execute(
+                "
+                INSERT INTO commands (
+                    id, project_id, command, normalized_hash, summary,
+                    source_agent, conversation_id, pinned, seen_count, run_count,
+                    created_at, last_seen_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, 'manual', NULL, ?6, 1, 0, ?7, ?7)
+                ",
+                params![
+                    id,
+                    target_id,
+                    normalized,
+                    hash,
+                    clean_summary,
+                    if pinned { 1 } else { 0 },
+                    now
+                ],
+            )?;
+            id
+        };
+
+        self.touch_project(target_id, &now)?;
+        self.get_command(&saved_id)?
+            .context("failed to reload saved manual command")
+    }
+
+    /// Queues an auto-captured command for user confirmation before saving into `commands`.
+    /// Returns `Ok(None)` if the command is empty or already exists in `commands` for this project.
+    pub fn enqueue_pending_capture(
+        &self,
+        proj: &ResolvedProject,
+        raw_command: &str,
+        summary: &str,
+        source_agent: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        let normalized = normalize_command(raw_command);
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+
+        let hash = hash_command(&normalized);
+        let now = now_rfc3339();
+        let clean_summary = summary.trim();
+
+        let existing_saved_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM commands WHERE project_id = ?1 AND normalized_hash = ?2",
+                params![proj.id, hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(saved_id) = existing_saved_id {
+            self.conn.execute(
+                "
+                UPDATE commands
+                SET seen_count = seen_count + 1,
+                    last_seen_at = ?1,
+                    summary = CASE
+                        WHEN summary = '' AND ?2 != '' THEN ?2
+                        ELSE summary
+                    END,
+                    conversation_id = COALESCE(?3, conversation_id)
+                WHERE id = ?4
+                ",
+                params![now, clean_summary, conversation_id, saved_id],
+            )?;
+            self.touch_project(&proj.id, &now)?;
+            return Ok(None);
+        }
+
+        let existing_proj: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT name, root_path FROM projects WHERE id = ?1",
+                params![proj.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let (proj_name, proj_path) = match existing_proj {
+            Some((name, path)) => (name, path.or_else(|| proj.root_path.clone())),
+            None => (proj.name.clone(), proj.root_path.clone()),
+        };
+
+        let existing_pending_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM pending_captures WHERE project_id = ?1 AND normalized_hash = ?2",
+                params![proj.id, hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(id) = existing_pending_id {
+            self.conn.execute(
+                "
+                UPDATE pending_captures
+                SET project_name = ?1,
+                    project_path = COALESCE(?2, project_path),
+                    summary = CASE
+                        WHEN summary = '' AND ?3 != '' THEN ?3
+                        ELSE summary
+                    END,
+                    conversation_id = COALESCE(?4, conversation_id),
+                    prompted = 0,
+                    created_at = ?5
+                WHERE id = ?6
+                ",
+                params![proj_name, proj_path, clean_summary, conversation_id, now, id],
+            )?;
+            Ok(Some(id))
+        } else {
+            let id = Uuid::new_v4().to_string();
+            self.conn.execute(
+                "
+                INSERT INTO pending_captures (
+                    id, project_id, project_name, project_path, command, normalized_hash,
+                    summary, source_agent, conversation_id, prompted, created_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)
+                ",
+                params![
+                    id,
+                    proj.id,
+                    proj_name,
+                    proj_path,
+                    normalized,
+                    hash,
+                    clean_summary,
+                    source_agent,
+                    conversation_id,
+                    now
+                ],
+            )?;
+            Ok(Some(id))
+        }
+    }
+
+    pub fn list_pending_captures(&self) -> Result<Vec<PendingCapture>> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT
+                pc.id,
+                pc.project_id,
+                COALESCE(p.name, pc.project_name) AS project_name,
+                COALESCE(p.root_path, pc.project_path) AS project_path,
+                pc.command,
+                pc.summary,
+                pc.source_agent,
+                pc.conversation_id,
+                pc.prompted,
+                pc.created_at
+            FROM pending_captures pc
+            LEFT JOIN projects p ON p.id = pc.project_id
+            ORDER BY pc.created_at ASC
+            ",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let command: String = row.get(4)?;
+            let safety_warning = inspect_command(&command);
+            Ok(PendingCapture {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                project_name: row.get(2)?,
+                project_path: row.get(3)?,
+                command,
+                summary: row.get(5)?,
+                source_agent: row.get(6)?,
+                conversation_id: row.get(7)?,
+                prompted: row.get::<_, i64>(8)? != 0,
+                created_at: row.get(9)?,
+                safety_warning,
+            })
+        })?;
+
+        let mut items = Vec::new();
+        for row in rows {
+            items.push(row?);
+        }
+        Ok(items)
+    }
+
+    pub fn count_pending_captures(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_captures",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn has_unprompted_pending_captures(&self) -> Result<bool> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_captures WHERE prompted = 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    pub fn mark_pending_captures_prompted(&self) -> Result<()> {
+        self.conn.execute(
+            "UPDATE pending_captures SET prompted = 1 WHERE prompted = 0",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Confirms selected pending captures, persists them into `commands`, and clears processed pending items.
+    pub fn confirm_pending_captures(
+        &mut self,
+        items: &[ConfirmPendingItem],
+        clear_ids: &[String],
+    ) -> Result<Vec<CommandRecord>> {
+        let now = now_rfc3339();
+        let tx = self.conn.transaction()?;
+        let mut saved_ids = Vec::new();
+        let mut to_delete: HashSet<String> = clear_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        for item in items {
+            let pending_id = item.id.trim();
+            if !pending_id.is_empty() {
+                to_delete.insert(pending_id.to_string());
+            }
+
+            let normalized = normalize_command(&item.command);
+            if normalized.is_empty() {
+                anyhow::bail!("待保存的命令行内容不能为空");
+            }
+            let hash = hash_command(&normalized);
+            let clean_summary = item.summary.trim();
+
+            let pending_meta: Option<(String, String, Option<String>, String, Option<String>)> =
+                if pending_id.is_empty() {
+                    None
+                } else {
+                    tx.query_row(
+                        "
+                        SELECT project_id, project_name, project_path, source_agent, conversation_id
+                        FROM pending_captures
+                        WHERE id = ?1
+                        ",
+                        params![pending_id],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                };
+
+            let target_project_id = if item.project_id.trim().is_empty() {
+                pending_meta
+                    .as_ref()
+                    .map(|m| m.0.clone())
+                    .unwrap_or_else(|| UNCATEGORIZED_PROJECT_ID.to_string())
+            } else {
+                item.project_id.trim().to_string()
+            };
+
+            let project_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)",
+                params![target_project_id],
+                |row| row.get(0),
+            )?;
+
+            if !project_exists {
+                if let Some((orig_pid, orig_name, orig_path, _, _)) = &pending_meta {
+                    if orig_pid == &target_project_id {
+                        tx.execute(
+                            "
+                            INSERT INTO projects (id, name, root_path, created_at, updated_at)
+                            VALUES (?1, ?2, ?3, ?4, ?4)
+                            ON CONFLICT(id) DO UPDATE SET
+                                root_path = COALESCE(projects.root_path, excluded.root_path),
+                                updated_at = excluded.updated_at
+                            ",
+                            params![orig_pid, orig_name, orig_path, now],
+                        )?;
+                    } else {
+                        anyhow::bail!("目标项目不存在: {}", target_project_id);
+                    }
+                } else {
+                    anyhow::bail!("目标项目不存在: {}", target_project_id);
+                }
+            }
+
+            let source_agent = pending_meta
+                .as_ref()
+                .map(|m| m.3.as_str())
+                .unwrap_or("antigravity");
+            let conversation_id = pending_meta.as_ref().and_then(|m| m.4.as_deref());
+
+            let existing_cmd_id: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM commands WHERE project_id = ?1 AND normalized_hash = ?2",
+                    params![target_project_id, hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            let cmd_id = if let Some(id) = existing_cmd_id {
+                tx.execute(
+                    "
+                    UPDATE commands
+                    SET seen_count = seen_count + 1,
+                        last_seen_at = ?1,
+                        summary = CASE
+                            WHEN ?2 != '' THEN ?2
+                            ELSE summary
+                        END,
+                        conversation_id = COALESCE(?3, conversation_id)
+                    WHERE id = ?4
+                    ",
+                    params![now, clean_summary, conversation_id, id],
+                )?;
+                id
+            } else {
+                let id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "
+                    INSERT INTO commands (
+                        id, project_id, command, normalized_hash, summary,
+                        source_agent, conversation_id, pinned, seen_count, run_count,
+                        created_at, last_seen_at
+                    )
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 1, 0, ?8, ?8)
+                    ",
+                    params![
+                        id,
+                        target_project_id,
+                        normalized,
+                        hash,
+                        clean_summary,
+                        source_agent,
+                        conversation_id,
+                        now
+                    ],
+                )?;
+                id
+            };
+
+            tx.execute(
+                "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+                params![now, target_project_id],
+            )?;
+            saved_ids.push(cmd_id);
+        }
+
+        for id in to_delete {
+            tx.execute("DELETE FROM pending_captures WHERE id = ?1", params![id])?;
+        }
+
+        tx.commit()?;
+
+        let mut records = Vec::with_capacity(saved_ids.len());
+        for id in saved_ids {
+            if let Some(rec) = self.get_command(&id)? {
+                records.push(rec);
+            }
+        }
+        Ok(records)
+    }
+
+    pub fn discard_pending_captures(&mut self, ids: &[String]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
+        for id in ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            deleted += tx.execute("DELETE FROM pending_captures WHERE id = ?1", params![trimmed])?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
 }
 
 fn hash_command(normalized: &str) -> String {
@@ -545,5 +1242,183 @@ mod tests {
 
         assert_eq!(list[1].id, id2);
         assert!(list[1].safety_warning.as_ref().unwrap().has_high_risk);
+    }
+
+    #[test]
+    fn creates_manual_project_and_moves_commands_including_uncategorized() {
+        let dir = tempdir().unwrap();
+        let proj_dir = dir.path().join("custom-app");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let mut store = Store::open(&dir.path().join("test.db")).unwrap();
+        let manual = store
+            .create_project("我的自定义项目", Some(&proj_dir.to_string_lossy()))
+            .unwrap();
+        assert_eq!(manual.name, "我的自定义项目");
+        assert_eq!(manual.command_count, 0);
+
+        // Empty manual project appears in list_projects
+        let projects = store.list_projects().unwrap();
+        assert!(projects.iter().any(|p| p.id == manual.id && p.name == "我的自定义项目"));
+
+        // Hook capture for the same path preserves manual name
+        let resolved = crate::project::resolve_project(&[proj_dir.to_string_lossy().to_string()], None);
+        assert_eq!(resolved.id, manual.id);
+        let c1 = store
+            .upsert_command(&resolved, "pnpm dev", "启动服务", "antigravity", None)
+            .unwrap();
+        let projects_after = store.list_projects().unwrap();
+        assert_eq!(
+            projects_after.iter().find(|p| p.id == manual.id).unwrap().name,
+            "我的自定义项目"
+        );
+
+        // Add commands in uncategorized, including one duplicate command to test merge
+        let uncat = ResolvedProject::uncategorized();
+        let u1 = store
+            .upsert_command(&uncat, "pnpm dev", "", "antigravity", None)
+            .unwrap();
+        let u2 = store
+            .upsert_command(&uncat, "pnpm test", "跑测试", "antigravity", None)
+            .unwrap();
+        store.toggle_pin(&u1).unwrap();
+
+        // Move both u1 and u2 to manual project
+        let moved = store.move_commands(&[u1.clone(), u2.clone()], &manual.id).unwrap();
+        assert_eq!(moved, 2);
+
+        let manual_cmds = store.list_commands(Some(&manual.id), None, None).unwrap();
+        assert_eq!(manual_cmds.len(), 2);
+        let dev_cmd = manual_cmds.iter().find(|c| c.id == c1).unwrap();
+        assert_eq!(dev_cmd.seen_count, 2);
+        assert!(dev_cmd.pinned);
+        assert_eq!(dev_cmd.summary, "启动服务");
+        assert!(manual_cmds.iter().any(|c| c.id == u2 && c.command == "pnpm test"));
+
+        // Move pnpm test back to uncategorized
+        let moved_back = store
+            .move_commands(&[u2.clone()], UNCATEGORIZED_PROJECT_ID)
+            .unwrap();
+        assert_eq!(moved_back, 1);
+        let uncat_cmds = store
+            .list_commands(Some(UNCATEGORIZED_PROJECT_ID), None, None)
+            .unwrap();
+        assert_eq!(uncat_cmds.len(), 1);
+        assert_eq!(uncat_cmds[0].id, u2);
+    }
+
+    #[test]
+    fn deserializes_legacy_settings_with_auto_capture_default_true() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db")).unwrap();
+
+        let legacy_json = r#"{"hotkey":"Alt+Space","terminalKind":"iterm2","customTerminalTemplate":"","openInNewTab":true,"maxTrayProjects":4,"maxTrayCommandsPerProject":3}"#;
+        store
+            .conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app_settings', ?1)",
+                params![legacy_json],
+            )
+            .unwrap();
+
+        let loaded = store.get_settings().unwrap();
+        assert_eq!(loaded.hotkey, "Alt+Space");
+        assert!(loaded.open_in_new_tab);
+        assert!(loaded.auto_capture_enabled);
+    }
+
+    #[test]
+    fn adds_manual_command_and_handles_pending_capture_confirmation() {
+        let dir = tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("test.db")).unwrap();
+
+        // 1. Manual command in uncategorized
+        let manual_rec = store
+            .add_manual_command(
+                UNCATEGORIZED_PROJECT_ID,
+                "docker compose up -d",
+                "启动容器",
+                true,
+            )
+            .unwrap();
+        assert_eq!(manual_rec.source_agent, "manual");
+        assert!(manual_rec.pinned);
+        assert_eq!(manual_rec.summary, "启动容器");
+
+        // 2. Pending captures for a brand new project are NOT in projects/commands until confirmed
+        let new_proj = ResolvedProject {
+            id: "proj_new_demo".to_string(),
+            name: "new-demo".to_string(),
+            root_path: Some("/Users/dev/new-demo".to_string()),
+        };
+        let p1 = store
+            .enqueue_pending_capture(&new_proj, "pnpm dev", "启动开发", "antigravity", Some("c1"))
+            .unwrap()
+            .unwrap();
+        let p2 = store
+            .enqueue_pending_capture(&new_proj, "pnpm test", "运行测试", "antigravity", Some("c1"))
+            .unwrap()
+            .unwrap();
+
+        assert!(store.has_unprompted_pending_captures().unwrap());
+        assert_eq!(store.list_pending_captures().unwrap().len(), 2);
+        assert!(!store
+            .list_projects()
+            .unwrap()
+            .iter()
+            .any(|p| p.id == new_proj.id));
+
+        // Mark prompted
+        store.mark_pending_captures_prompted().unwrap();
+        assert!(!store.has_unprompted_pending_captures().unwrap());
+
+        // Confirm only p1 and clear both [p1, p2]
+        let saved = store
+            .confirm_pending_captures(
+                &[ConfirmPendingItem {
+                    id: p1.clone(),
+                    project_id: new_proj.id.clone(),
+                    command: "pnpm dev --port 3000".to_string(),
+                    summary: "启动本地服务".to_string(),
+                }],
+                &[p1, p2],
+            )
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].command, "pnpm dev --port 3000");
+        assert_eq!(saved[0].summary, "启动本地服务");
+        assert!(store.list_pending_captures().unwrap().is_empty());
+
+        // Confirming created the project and saved the command
+        let cmds = store
+            .list_commands(Some(&new_proj.id), None, None)
+            .unwrap();
+        assert_eq!(cmds.len(), 1);
+
+        // Already-saved command does not enqueue again
+        let dup = store
+            .enqueue_pending_capture(
+                &new_proj,
+                "pnpm dev --port 3000",
+                "",
+                "antigravity",
+                Some("c2"),
+            )
+            .unwrap();
+        assert!(dup.is_none());
+
+        // Discard pending capture leaves commands untouched
+        let p3 = store
+            .enqueue_pending_capture(&new_proj, "pnpm lint", "检查代码", "antigravity", Some("c3"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.discard_pending_captures(&[p3]).unwrap(), 1);
+        assert_eq!(
+            store
+                .list_commands(Some(&new_proj.id), None, None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }

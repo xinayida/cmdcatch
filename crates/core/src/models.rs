@@ -71,7 +71,7 @@ pub struct LaunchOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub hotkey: String,
     pub terminal_kind: TerminalKind,
@@ -79,17 +79,19 @@ pub struct AppSettings {
     pub open_in_new_tab: bool,
     pub max_tray_projects: usize,
     pub max_tray_commands_per_project: usize,
+    pub auto_capture_enabled: bool,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            hotkey: "CommandOrControl+Shift+K".to_string(),
+            hotkey: "Control+Command+K".to_string(),
             terminal_kind: TerminalKind::Auto,
             custom_terminal_template: String::new(),
             open_in_new_tab: false,
             max_tray_projects: 6,
             max_tray_commands_per_project: 5,
+            auto_capture_enabled: true,
         }
     }
 }
@@ -107,6 +109,31 @@ pub struct HookInstallStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractedCommand {
+    pub command: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCapture {
+    pub id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: Option<String>,
+    pub command: String,
+    pub summary: String,
+    pub source_agent: String,
+    pub conversation_id: Option<String>,
+    pub prompted: bool,
+    pub created_at: String,
+    pub safety_warning: Option<SafetyWarning>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfirmPendingItem {
+    pub id: String,
+    pub project_id: String,
     pub command: String,
     pub summary: String,
 }

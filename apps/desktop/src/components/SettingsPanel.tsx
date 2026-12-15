@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCircle2, Plug, XCircle } from "lucide-react";
 import type { AppSettings, HookInstallStatus, TerminalKind } from "../types";
 
@@ -22,6 +22,10 @@ export function SettingsPanel({
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    setDraft(settings);
+  }, [settings]);
+
   const handleSave = async () => {
     setBusy(true);
     try {
@@ -35,7 +39,26 @@ export function SettingsPanel({
   return (
     <div className="settings-view">
       <div className="settings-card">
-        <h3>Agent Hook 插件管理</h3>
+        <h3>Agent Hook 插件与自动抓取</h3>
+        <div className="field-row">
+          <div className="field-label">
+            <span>开启自动抓取指令</span>
+            <small>
+              开启后，AI 回复中的命令行会先弹窗提示，经您确认后再保存到指令库
+            </small>
+          </div>
+          <label className="switch-control">
+            <input
+              type="checkbox"
+              checked={draft.autoCaptureEnabled}
+              onChange={(e) =>
+                setDraft({ ...draft, autoCaptureEnabled: e.target.checked })
+              }
+            />
+            <span className="switch-slider" />
+          </label>
+        </div>
+
         <div className="field-row">
           <div className="field-label">
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -83,7 +106,7 @@ export function SettingsPanel({
         <div className="field-row">
           <div className="field-label">
             <span>全局呼出快捷键</span>
-            <small>例如 CommandOrControl+Shift+K 或 Alt+Space</small>
+            <small>例如 Control+Command+K 或 Alt+Space</small>
           </div>
           <input
             className="text-input"
